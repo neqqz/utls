@@ -47,6 +47,10 @@ func (hs *clientHandshakeStateTLS13) utlsReadServerCertificate(msg any) (process
 	return nil, nil
 }
 
+// maxUncompressedCertLen bounds the server-declared size of a decompressed
+// Certificate message. Generous: real chains are tens of KiB at most.
+const maxUncompressedCertLen = 1 << 17
+
 // called by (*clientHandshakeStateTLS13).utlsReadServerCertificate() when UtlsCompressCertExtension is used
 func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateMsg) (*certificateMsgTLS13, error) {
 	var (
@@ -94,6 +98,10 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
 		return nil, fmt.Errorf("unsupported algorithm (%d)", m.algorithm)
 	}
 
+	if m.uncompressedLength > maxUncompressedCertLen {
+		c.sendAlert(alertBadCertificate)
+		return nil, fmt.Errorf("uncompressed certificate too large (%d)", m.uncompressedLength)
+	}
 	rawMsg := make([]byte, m.uncompressedLength+4) // +4 for message type and uint24 length field
 	rawMsg[0] = typeCertificate
 	rawMsg[1] = uint8(m.uncompressedLength >> 16)
@@ -111,6 +119,13 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
 		// https://datatracker.ietf.org/doc/html/rfc8879#section-4
 		c.sendAlert(alertBadCertificate)
 		return nil, fmt.Errorf("decompressed len (%d) does not match specified len (%d)", n, m.uncompressedLength)
+	}
+	// The stream must end exactly here. This also makes zlib/zstd verify
+	// their trailing checksum, which ReadFull above does not reach.
+	var extra [1]byte
+	if k, rerr := decompressed.Read(extra[:]); k > 0 || (rerr != nil && !errors.Is(rerr, io.EOF)) {
+		c.sendAlert(alertBadCertificate)
+		return nil, fmt.Errorf("decompressed data does not end at the specified len (%d): %v", m.uncompressedLength, rerr)
 	}
 	certMsg := new(certificateMsgTLS13)
 	if !certMsg.unmarshal(rawMsg) {
