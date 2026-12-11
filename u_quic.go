@@ -50,7 +50,7 @@ func (q *UQUICConn) Start(ctx context.Context) error {
 	}
 	q.conn.quic.started = true
 	if q.conn.config.MinVersion < VersionTLS13 {
-		return quicError(errors.New("tls: Config MinVersion must be at least TLS 1.13"))
+		return quicError(errors.New("tls: Config MinVersion must be at least TLS 1.3"))
 	}
 	go q.conn.HandshakeContext(ctx)
 	if _, ok := <-q.conn.quic.blockedc; !ok {
@@ -63,19 +63,15 @@ func (q *UQUICConn) ApplyPreset(p *ClientHelloSpec) error {
 	return q.conn.ApplyPreset(p)
 }
 
-// HandshakeState exposes the underlying UConn's HandshakeState (in
-// particular Hello.Random and Hello.KeyShares) for callers that need to
-// inspect or patch ClientHello fields between ApplyPreset and Start — e.g.
-// to bind an anti-replay value to this specific handshake's own key_share
-// rather than sending a value that's identical, and therefore replayable,
-// across every handshake in some outside rotation window.
-//
-// Only safe to call, and only meaningful to mutate, between ApplyPreset and
-// Start: ApplyPreset is what populates Hello, and Start hands the connection
-// to a separate handshake goroutine that reads these same fields to marshal
-// and send the ClientHello — mutating after Start is a data race.
+// HandshakeState exposes the underlying UConn's HandshakeState for callers
+// that need to inspect or patch ClientHello fields between ApplyPreset and Start.
 func (q *UQUICConn) HandshakeState() *PubClientHandshakeState {
 	return &q.conn.HandshakeState
+}
+
+// Extensions returns the underlying UConn's cloned extension slice.
+func (q *UQUICConn) Extensions() []TLSExtension {
+	return q.conn.Extensions
 }
 
 // NextEvent returns the next event occurring on the connection.
@@ -88,12 +84,18 @@ func (q *UQUICConn) NextEvent() QUICEvent {
 		qs.events[last].Data[0] = 0
 	}
 	if qs.nextEvent >= len(qs.events) && qs.waitingForDrain {
-		// A QUICResumeSession event is pending: the handshake goroutine is
-		// blocked until the caller has drained the events and had a chance to
-		// adjust the SessionState (see Conn.quicResumeSession).
 		qs.waitingForDrain = false
 		<-qs.signalc
 		<-qs.blockedc
+	}
+	if err := q.conn.handshakeErr; err != nil {
+		if qs.errorReturned {
+			return QUICEvent{Kind: QUICNoEvent}
+		}
+		qs.errorReturned = true
+		qs.events = nil
+		qs.nextEvent = 0
+		return QUICEvent{Kind: QUICErrorEvent, Err: q.conn.handshakeErr}
 	}
 	if qs.nextEvent >= len(qs.events) {
 		qs.events = qs.events[:0]
@@ -108,10 +110,11 @@ func (q *UQUICConn) NextEvent() QUICEvent {
 
 // Close closes the connection and stops any in-progress handshake.
 func (q *UQUICConn) Close() error {
-	if q.conn.quic.cancel == nil {
+	if q.conn.quic.ctx == nil {
 		return nil // never started
 	}
 	q.conn.quic.cancel()
+	<-q.conn.quic.signalc
 	for range q.conn.quic.blockedc {
 		// Wait for the handshake goroutine to return.
 	}
@@ -176,8 +179,9 @@ func (q *UQUICConn) SendSessionTicket(opts QUICSessionTicketOptions) error {
 }
 
 // StoreSession stores a session previously received in a QUICStoreSession event
-// in the ClientSessionCache. The application may process additional events or
-// modify the SessionState before storing the session.
+// in the ClientSessionCache.
+// The application may process additional events or modify the SessionState
+// before storing the session.
 func (q *UQUICConn) StoreSession(session *SessionState) error {
 	c := q.conn
 	if !c.isClient {
@@ -205,14 +209,16 @@ func (q *UQUICConn) SetTransportParameters(params []byte) {
 	if params == nil {
 		params = []byte{}
 	}
-	q.conn.quic.transportParams = params // this won't be used for building ClientHello when using a preset
+	q.conn.quic.transportParams = params
 
-	// // instead, we set the transport parameters hold by the ClientHello
-	// for _, ext := range q.conn.Extensions {
-	// 	if qtp, ok := ext.(*QUICTransportParametersExtension); ok {
-	// 		qtp.TransportParametersExtData = params
-	// 	}
-	// }
+	// A ClientHello built from a preset marshals its own
+	// QUICTransportParametersExtension, which ApplyPreset cloned from the
+	// caller's spec. Put the parameters there, so they reach the peer.
+	for _, ext := range q.conn.Extensions {
+		if qtp, ok := ext.(*QUICTransportParametersExtension); ok {
+			qtp.marshalResult = append([]byte{}, params...)
+		}
+	}
 
 	if q.conn.quic.started {
 		<-q.conn.quic.signalc
